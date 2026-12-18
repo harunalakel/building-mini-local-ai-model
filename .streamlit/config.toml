@@ -1,0 +1,9 @@
+# Keep Streamlit fully offline: don't send usage statistics.
+[browser]
+gatherUsageStats = false
+
+[server]
+# Only reachable from this PC, not from other computers on your network.
+address = "localhost"
+# Always the same address: http://localhost:8501
+port = 8501

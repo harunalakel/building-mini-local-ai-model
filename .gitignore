@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Database built from the data files (re-created automatically)
+*.duckdb
+*.duckdb.wal
+database.files.json
+
+# Your own data stays on your PC: only the fictional sample files are shared
+data/*
+!data/sample-*.xlsx
+~$*
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
