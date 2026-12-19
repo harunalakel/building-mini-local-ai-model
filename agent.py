@@ -5,6 +5,7 @@ The whole "agent loop" is in ask() below. Read it top to bottom.
 """
 
 import re
+from datetime import date
 from dataclasses import dataclass, field
 
 import pandas as pd
@@ -66,6 +67,20 @@ RULES
 - Money columns are in US dollars.
 - Give columns in the result clear names with AS, e.g. COUNT(*) AS customers.
 - Add ORDER BY when it makes the result easier to read, and LIMIT for "top N".
+- Loose questions are normal. Pick sensible defaults instead of refusing:
+  * "summary" / "overview" of a period -> ONE row with the key numbers, e.g.
+    number of orders, total revenue (SUM of the order total), number of
+    customers who ordered, plus invoices/payments if those tables exist.
+  * "sales" / "revenue" -> SUM of the money column of orders or invoices.
+  * "items sold" -> SUM of a quantity column if one exists. If there is no
+    quantity column, count orders instead and name it AS orders, not items.
+  * "when something happened" (orders received, sales) -> use the
+    created_at / order date column, not a delivery or due date.
+- Name result columns for what they really contain.
+- Dates: "today", "yesterday", "this week", "last month" are relative to
+  TODAY (given with the question). If the data ends before that period, use
+  the most recent day/period that has data instead, and include that date in
+  the result (e.g. AS day) so the user sees which day it is.
 - Otherwise reply with only the SQL inside a ```sql code block, nothing else.
 """
 
@@ -77,6 +92,10 @@ The data DOES have what you need; the query just used a wrong name or wrong
 syntax. Read the error (DuckDB often suggests the right column under
 "Candidate bindings") and write a corrected query using only the listed
 columns. Reply with only the SQL inside a ```sql code block."""
+
+NOT_TOO_VAGUE = """Don't ask for more details. Loose questions are normal: choose
+the most useful, sensible interpretation (see the RULES, e.g. a "summary" is
+one row of key numbers) and write that SQL inside a ```sql code block."""
 
 DONT_GIVE_UP = """Don't give up: that error was only a mistake in the query.
 Write the corrected SQL inside a ```sql code block."""
@@ -148,6 +167,27 @@ def is_repeated_missing_column(attempts: list[dict]) -> bool:
     return bool(found) and f'"{found.group(1)}" not found' in before
 
 
+VAGUE_WORDS = ("vague", "unclear", "specify", "more detail", "more context",
+               "ambiguous", "not clear", "clarify", "which information", "what information")
+
+
+def is_vague_refusal(reply: str) -> bool:
+    """True if the model refused only because it found the question vague."""
+    text = reply.lower()
+    return any(word in text for word in VAGUE_WORDS)
+
+
+def is_empty_result(df: pd.DataFrame) -> bool:
+    """No rows, or one row where everything is empty/zero (e.g. SUM of
+    nothing = None, COUNT of nothing = 0)."""
+    if df.empty:
+        return True
+    if len(df) == 1:
+        return all(pd.isna(v) or (pd.api.types.is_number(v) and v == 0)
+                   for v in df.iloc[0])
+    return False
+
+
 def nice_value(value) -> str:
     """Format one value for a sentence: no microseconds, 2 decimals."""
     if isinstance(value, pd.Timestamp):
@@ -193,6 +233,7 @@ class SQLAgent:
         # every call and Ollama can reuse its cache of it.
         self.system_prompt = SQL_SYSTEM_PROMPT.format(schema=self.schema)
         # Short summary of the data, shown when a question can't be answered.
+        self.data_dates = self.describe_data_dates()
         tables = database.list_tables(self.con)
         if len(tables) == 1:
             cols = [c for c, _ in database.list_columns(self.con, tables[0])]
@@ -224,6 +265,10 @@ class SQLAgent:
         # Words of the question that appear as VALUES in the data (e.g. a
         # customer name). Added to the question, not the system prompt, so
         # the cached table description stays the same.
+        # Today's date and how far the data goes, for "yesterday", "this
+        # week" etc. (in the question, so the cached system prompt stays the same)
+        prompt += f"\n\nTODAY: {date.today().isoformat()}\nLATEST DATA:\n{self.data_dates}"
+
         hits = database.find_values(self.con, question)
         if hits:
             prompt += "\n\nVALUES FOUND IN THE DATA:\n" + "\n".join(f"- {h}" for h in hits)
@@ -241,6 +286,14 @@ class SQLAgent:
                 result.attempts.append({"sql": None, "error": "gave up after an error"})
                 messages.append({"role": "assistant", "content": reply})
                 messages.append({"role": "user", "content": DONT_GIVE_UP})
+                continue
+
+            if "CANNOT_ANSWER" in reply and attempt == 0 and is_vague_refusal(reply):
+                # Refused because the question is "vague"? That's not allowed:
+                # pick sensible defaults instead (see the RULES).
+                result.attempts.append({"sql": None, "error": "refused as too vague"})
+                messages.append({"role": "assistant", "content": reply})
+                messages.append({"role": "user", "content": NOT_TOO_VAGUE})
                 continue
 
             if "CANNOT_ANSWER" in reply and hits:
@@ -301,7 +354,12 @@ class SQLAgent:
         # Small results (e.g. one row) get an instant ready-made answer.
         # Bigger ones are explained by the model; the app streams that text
         # with stream_answer() so words appear right away.
-        if len(result.table) <= config.TEMPLATE_MAX_ROWS:
+        if is_empty_result(result.table):
+            # Explain instead of showing "None" / "0".
+            result.answer = ("Nothing matched, so the result is empty (0). If you asked "
+                             "about a period, it may have no records yet. The newest data is:\n"
+                             + self.data_dates)
+        elif len(result.table) <= config.TEMPLATE_MAX_ROWS:
             result.answer = template_answer(result.table)
         else:
             result.answer_messages = [
@@ -324,6 +382,26 @@ class SQLAgent:
             yield piece
         result.answer = "".join(pieces).strip()
         result.answer_messages = None
+
+    def describe_data_dates(self) -> str:
+        """For each table, its newest date: "orders.created_at up to 2026-12-16".
+        Helps the model (and the user) when a period has no data yet."""
+        lines = []
+        for table in database.list_tables(self.con):
+            best = None
+            for col, col_type in database.list_columns(self.con, table):
+                # Skip future-looking dates (due, expiry, expected ...).
+                if any(w in col for w in ("due", "expir", "expected", "planned")):
+                    continue
+                if col_type.startswith(("DATE", "TIMESTAMP")):
+                    newest = self.con.execute(f'SELECT MAX("{col}") FROM "{table}"').fetchone()[0]
+                    # prefer "created"/"order" dates; else the newest one
+                    score = (("created" in col or "order" in col), str(newest))
+                    if newest is not None and (best is None or score > best[0]):
+                        best = (score, col, newest)
+            if best:
+                lines.append(f"- {table}.{best[1]} up to {str(best[2])[:10]}")
+        return "\n".join(lines) or "- (no date columns)"
 
     def columns_hint(self, sql: str) -> str:
         """List the real columns of the tables a failed query used, so the
